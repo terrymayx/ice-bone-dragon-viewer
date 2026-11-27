@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ice Bone Dragon · Ink Studio</title>
+  <style>
+    :root {
+      --bg: #0a1219;
+      --shadow: #213545;
+      --stone: #2d5170;
+      --frost: #8ab2cb;
+      --bone: #bbd3d9;
+      --highlight: #d7d9d4;
+      --glow: #fbb577;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--bone); font-family: "Segoe UI", "Helvetica Neue", sans-serif; }
+    body { display: flex; flex-direction: column; min-height: 100%; }
+    header {
+      display: flex; align-items: baseline; justify-content: space-between;
+      gap: 16px; padding: 14px 20px 10px; border-bottom: 1px solid var(--shadow);
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: .12em; color: var(--highlight); }
+    header p { margin: 0; font-size: 12px; color: var(--frost); letter-spacing: .04em; }
+    .stage { flex: 1; display: flex; min-height: 0; position: relative; background: var(--bg); }
+    canvas {
+      display: block; width: 100%; height: 100%;
+      image-rendering: pixelated; image-rendering: crisp-edges;
+      touch-action: none; cursor: grab; outline: none;
+    }
+    canvas:active { cursor: grabbing; }
+    #status {
+      position: absolute; left: 16px; bottom: 14px;
+      font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--frost); pointer-events: none; letter-spacing: .04em;
+    }
+    #status.error { color: #e08a7a; }
+    #hint {
+      position: absolute; right: 16px; bottom: 14px;
+      font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--stone); pointer-events: none; text-align: right;
+    }
+    #loading {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      flex-direction: column; gap: 10px; background: var(--bg); color: var(--frost);
+      font-size: 14px; letter-spacing: .08em;
+    }
+    #loading[hidden] { display: none; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--glow); box-shadow: 0 0 12px var(--glow); }
+    footer {
+      display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 16px 14px;
+      border-top: 1px solid var(--shadow); background: #070e14;
+    }
+    footer button {
+      appearance: none; border: 1px solid var(--stone); background: #0c151e;
+      color: var(--frost); padding: 7px 11px; font: 11px/1 ui-monospace, Menlo, monospace;
+      letter-spacing: .06em; cursor: pointer; border-radius: 2px;
+    }
+    footer button:hover { border-color: var(--frost); color: var(--highlight); }
+    footer button.active { border-color: var(--glow); color: var(--glow); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ICE BONE DRAGON</h1>
+    <p>Ink Studio WebGL viewer · same sculpt as the six stills</p>
+  </header>
+  <div class="stage">
+    <canvas id="view" tabindex="0" aria-label="Ice bone dragon viewer"></canvas>
+    <div id="loading"><span class="dot"></span><span>Sculpting the ice cave…</span></div>
+    <div id="status">Preparing</div>
+    <div id="hint">Drag to orbit · Scroll to zoom · 1–6 for views</div>
+  </div>
+  <footer id="views"></footer>
+  <script type="module">
+    import { createRenderer } from './vendor/webgl.mjs';
+    import { KIT, PixelLook, makeBuilder, makeSculpt } from './vendor/ink-studio.bake.mjs';
+
+    const VIEWS = [
+      { id: 'front', label: 'FRONT', yaw: 0, pitch: 0.16, dist: 8.6, target: [0, 1.7, 0.85] },
+      { id: 'three_quarter_front', label: '3/4 FRONT', yaw: 0.68, pitch: 0.11, dist: 9.2, target: [0, 1.7, 0.5] },
+      { id: 'left_side', label: 'LEFT SIDE', yaw: Math.PI / 2, pitch: 0.08, dist: 9.6, target: [0, 1.65, 0.25] },
+      { id: 'back', label: 'BACK', yaw: Math.PI, pitch: 0.12, dist: 9.0, target: [0, 1.7, -0.1] },
+      { id: 'three_quarter_right', label: '3/4 RIGHT', yaw: 2.15, pitch: 0.1, dist: 9.4, target: [0, 1.65, 0.1] },
+      { id: 'three_quarter_back', label: '3/4 BACK', yaw: 2.55, pitch: 0.11, dist: 9.4, target: [0, 1.65, -0.15] }
+    ];
+
+    const status = document.getElementById('status');
+    const loading = document.getElementById('loading');
+    const canvas = document.getElementById('view');
+    const bar = document.getElementById('views');
+
+    const camera = { ...copyCam(VIEWS[1]) };
+    let currentView = 'three_quarter_front';
+    let lerp = null;
+    let world = null;
+    let renderer = null;
+    let drag = null;
+    let first = true;
+    let last = 0;
+
+    const buttons = {};
+    for (const view of VIEWS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = view.label;
+      b.dataset.id = view.id;
+      b.addEventListener('click', () => goTo(view.id));
+      bar.appendChild(b);
+      buttons[view.id] = b;
+    }
+    setActive('three_quarter_front');
+
+    function copyCam(view) {
+      return { yaw: view.yaw, pitch: view.pitch, dist: view.dist, target: view.target.slice() };
+    }
+    function setActive(id) {
+      currentView = id;
+      for (const view of VIEWS) buttons[view.id].classList.toggle('active', view.id === id);
+    }
+    function wrapAngle(a) {
+      while (a > Math.PI) a -= Math.PI * 2;
+      while (a < -Math.PI) a += Math.PI * 2;
+      return a;
+    }
+    function goTo(id) {
+      const view = VIEWS.find(v => v.id === id);
+      if (!view) return;
+      setActive(id);
+      const from = { yaw: camera.yaw, pitch: camera.pitch, dist: camera.dist, target: camera.target.slice() };
+      const to = copyCam(view);
+      let dyaw = wrapAngle(to.yaw - from.yaw);
+      lerp = { t: 0, from, to: { ...to, yaw: from.yaw + dyaw } };
+    }
+
+    function loadScene() {
+      return fetch('./model.js').then(r => {
+        if (!r.ok) throw new Error('Could not load model.js (' + r.status + ')');
+        return r.text();
+      }).then(src => {
+        const module = { exports: {} };
+        const fn = new Function('module', 'exports', src);
+        fn(module, module.exports);
+        if (typeof module.exports !== 'function') throw new Error('model.js did not export a scene factory');
+        return module.exports({ makeBuilder, makeSculpt, KIT });
+      });
+    }
+
+    function artSize() {
+      const ratio = 1024 / 720;
+      const maxW = 512, maxH = 360;
+      const cssW = Math.max(320, canvas.clientWidth || 800);
+      const cssH = Math.max(220, canvas.clientHeight || 560);
+      const scale = Math.min(maxW / cssW, maxH / cssH, 1);
+      let w = Math.round(cssW * scale);
+      let h = Math.round(cssH * scale);
+      if (w / h > ratio) w = Math.round(h * ratio);
+      else h = Math.round(w / ratio);
+      return { width: Math.max(160, w), height: Math.max(112, h) };
+    }
+
+    function frame(now) {
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0;
+      last = now;
+      if (lerp) {
+        lerp.t = Math.min(1, lerp.t + dt / 0.45);
+        const u = 1 - Math.pow(1 - lerp.t, 3);
+        camera.yaw = lerp.from.yaw + (lerp.to.yaw - lerp.from.yaw) * u;
+        camera.pitch = lerp.from.pitch + (lerp.to.pitch - lerp.from.pitch) * u;
+        camera.dist = lerp.from.dist + (lerp.to.dist - lerp.from.dist) * u;
+        camera.target = lerp.from.target.map((v, i) => v + (lerp.to.target[i] - v) * u);
+        if (lerp.t >= 1) {
+          camera.yaw = wrapAngle(lerp.to.yaw);
+          lerp = null;
+        }
+      }
+      const size = artSize();
+      const opts = {
+        ...size,
+        camera: {
+          yaw: camera.yaw,
+          pitch: camera.pitch,
+          dist: camera.dist,
+          target: camera.target
+        },
+        time: 0,
+        colored: true
+      };
+      if (!first) opts.changedRows = [];
+      renderer.render(world, opts);
+      if (first) {
+        first = false;
+        loading.hidden = true;
+        window.iceDragonViewer.ready = true;
+      }
+      const label = VIEWS.find(v => v.id === currentView)?.label || 'ORBIT';
+      status.textContent = world.count.toLocaleString() + ' splats · ' + label + ' · ' + size.width + '×' + size.height;
+      requestAnimationFrame(frame);
+    }
+
+    canvas.addEventListener('pointerdown', e => {
+      canvas.focus({ preventScroll: true });
+      drag = [e.clientX, e.clientY];
+      canvas.setPointerCapture(e.pointerId);
+      lerp = null;
+      setActive(null);
+      currentView = 'orbit';
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const dx = e.clientX - drag[0], dy = e.clientY - drag[1];
+      drag = [e.clientX, e.clientY];
+      camera.yaw = wrapAngle(camera.yaw - dx * 0.005);
+      camera.pitch = Math.max(-0.2, Math.min(1.15, camera.pitch + dy * 0.004));
+    });
+    canvas.addEventListener('pointerup', () => { drag = null; });
+    canvas.addEventListener('pointercancel', () => { drag = null; });
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      lerp = null;
+      camera.dist = Math.max(4.5, Math.min(18, camera.dist * (1 + e.deltaY * 0.0012)));
+    }, { passive: false });
+    window.addEventListener('keydown', e => {
+      if (e.target && /input|textarea|select/i.test(e.target.tagName)) return;
+      const n = e.key >= '1' && e.key <= '6' ? Number(e.key) : 0;
+      if (n) goTo(VIEWS[n - 1].id);
+    });
+
+    window.iceDragonViewer = { ready: false, error: null, views: VIEWS, camera };
+
+    loadScene().then(scene => {
+      status.textContent = 'Baking ' + (scene.name || scene.id) + '…';
+      world = scene.build(scene.seed);
+      window.iceDragonViewer.world = world;
+      window.iceDragonViewer.splatCount = world.count;
+      renderer = createRenderer(canvas, { toolkit: { KIT, PixelLook } });
+      window.iceDragonViewer.renderer = renderer;
+      requestAnimationFrame(frame);
+    }).catch(err => {
+      console.error(err);
+      loading.hidden = true;
+      status.classList.add('error');
+      status.textContent = String(err && err.message || err);
+      window.iceDragonViewer.error = String(err && err.message || err);
+    });
+  </script>
+</body>
+</html>
